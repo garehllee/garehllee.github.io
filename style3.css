@@ -372,7 +372,7 @@ nav .fa { display: none; }
 .showreel {
   position: relative;
   width: calc(50% - 8px);
-  aspect-ratio: 21 / 9;
+  aspect-ratio: 16 / 9;
   overflow: hidden;
 }
 .showreel iframe {
