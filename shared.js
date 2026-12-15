@@ -6,6 +6,87 @@
 
 
 /* ─────────────────────────────────────────────────────────────
+   PROJECT VIEW TOGGLE — list (scrolling strips) ⇄ 3-column grid
+   No HTML changes needed. On any page with .projectcard elements,
+   this script:
+     1. wraps all sibling .projectcard divs in <div class="projects">
+     2. adds a toggle button to the right of the <h5> bar just above them
+   In grid view each card shows only the FIRST image/video in its
+   .portfolio-image-flex, so reorder those to change the thumbnail.
+   The choice is remembered between visits.
+   (Kept above the cursor code so the button exists before the
+   cursor's hover listeners are attached.)
+   ───────────────────────────────────────────────────────────── */
+(function () {
+  const STORAGE_KEY = 'projectView';
+
+  const GRID_ICON =
+    '<svg viewBox="0 0 34.5 22" aria-hidden="true">' +
+      '<rect x="0.75" y="0.75" width="8" height="8"/><rect x="13.25" y="0.75" width="8" height="8"/><rect x="25.75" y="0.75" width="8" height="8"/>' +
+      '<rect x="0.75" y="13.25" width="8" height="8"/><rect x="13.25" y="13.25" width="8" height="8"/><rect x="25.75" y="13.25" width="8" height="8"/>' +
+    '</svg>';
+  const LIST_ICON =
+    '<svg viewBox="0 0 34.5 22" aria-hidden="true">' +
+      '<rect x="0.75" y="0.75" width="33" height="4.5"/><rect x="0.75" y="8.75" width="33" height="4.5"/><rect x="0.75" y="16.75" width="33" height="4.5"/>' +
+    '</svg>';
+
+  function init() {
+    const firstCard = document.querySelector('.projectcard');
+    if (!firstCard) return;
+    const parent = firstCard.parentElement;
+
+    // 1. Wrap every .projectcard that shares this parent
+    const wrap = document.createElement('div');
+    wrap.className = 'projects';
+    parent.insertBefore(wrap, firstCard);
+    parent.querySelectorAll(':scope > .projectcard').forEach(card => wrap.appendChild(card));
+
+    // 2. Find the <h5> bar directly above the cards
+    let bar = wrap.previousElementSibling;
+    while (bar && bar.tagName !== 'H5') bar = bar.previousElementSibling;
+    if (!bar) return;
+    bar.classList.add('projects-bar');
+
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'view-toggle linkhover';
+    bar.appendChild(btn);
+
+    function setView(view) {
+      const isGrid = view === 'grid';
+      wrap.classList.toggle('grid-view', isGrid);
+      // icon shows the view you'll switch TO
+      btn.innerHTML = '<span class="view-toggle-label">' + (isGrid ? 'LIST' : 'GRID') + '</span>' +
+                      (isGrid ? LIST_ICON : GRID_ICON);
+      btn.setAttribute('aria-label', isGrid ? 'Show projects as list' : 'Show projects as grid');
+      btn.setAttribute('aria-pressed', String(isGrid));
+
+      wrap.querySelectorAll('.portfolio-image-flex').forEach(strip => {
+        strip.scrollLeft = 0;
+        // pause videos that are hidden in grid view; resume them in list view
+        strip.querySelectorAll(':scope > video:not(:first-child)').forEach(v => {
+          if (isGrid) v.pause(); else v.play().catch(() => {});
+        });
+      });
+
+      try { localStorage.setItem(STORAGE_KEY, view); } catch (e) {}
+    }
+
+    btn.addEventListener('click', () => {
+      setView(wrap.classList.contains('grid-view') ? 'list' : 'grid');
+    });
+
+    let saved = 'list';
+    try { saved = localStorage.getItem(STORAGE_KEY) || 'list'; } catch (e) {}
+    setView(saved);
+  }
+
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+  else init();
+})();
+
+
+/* ─────────────────────────────────────────────────────────────
    CUSTOM CURSOR
    ───────────────────────────────────────────────────────────── */
 (function () {

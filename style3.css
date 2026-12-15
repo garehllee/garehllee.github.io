@@ -420,6 +420,80 @@ nav .fa { display: none; }
 
 
 /* ============================================================
+   PROJECT VIEW TOGGLE + GRID VIEW
+   The button and .projects wrapper are added by shared.js.
+   ============================================================ */
+.projects-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.view-toggle {
+  background: none;
+  border: 0;
+  padding: 0;
+  margin: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font: inherit;
+  color: var(--accent);
+  cursor: pointer;
+}
+.view-toggle-label { line-height: 1; }
+.view-toggle svg { display: block; }
+.view-toggle svg {
+  width: 24px;
+  height: auto;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.5;
+}
+.view-toggle:hover,
+.view-toggle:focus-visible { color: var(--lightaccent); }
+
+/* Grid layout */
+.projects.grid-view {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  column-gap: 16px;
+  row-gap: 2.5rem;
+  margin-top: 2rem;
+}
+.projects.grid-view .projectcard { margin-top: 0; }
+
+/* Image on top, title underneath */
+.projects.grid-view .projectcard,
+.projects.grid-view .projectcard > a {
+  display: flex;
+  flex-direction: column;
+}
+.projects.grid-view .portfolio-image-flex { order: -1; }
+
+/* Single image: first item only, cropped to a consistent shape */
+.projects.grid-view .portfolio-image-flex {
+  margin: 0 0 .75rem;
+  height: auto;
+  aspect-ratio: 4 / 3;
+  overflow: hidden;
+}
+.projects.grid-view .portfolio-image-flex > * { display: none; }
+.projects.grid-view .portfolio-image-flex > :first-child {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+/* Card text: title left, tag right, description hidden */
+.projects.grid-view .two-column-flex { flex-wrap: nowrap; }
+.projects.grid-view .two-column-flex > div { width: auto; }
+.projects.grid-view .portfolio-flex-text { display: none; }
+.projects.grid-view .portfolio-flex-tag { text-align: right; }
+
+
+/* ============================================================
    PORTFOLIO (homepage mobile — hover-swap project cards)
    ============================================================ */
 .project          { text-decoration: none; color: var(--reg); }
