@@ -743,3 +743,850 @@ function scrollTo(id) {
 //   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init);
 //   else init();
 // })();
+
+/* ─────────────────────────────────────────────────────────────
+   RAG — responsive, InDesign-style rag for ragged-right text
+   Coded by Claude for Garrett.
+
+   For every paragraph and heading it:
+     1. measures each word in the real font, at the real column width
+     2. chooses all the line breaks for the paragraph together, scoring
+        an even right edge, no orphans, and no awkward breaks
+     3. nudges each line's tracking by up to ±20 (1/1000 em, as in
+        InDesign) to even the edge further
+     4. hyphenates long words only as a last resort, never in the first
+        two or last two lines
+     5. re-sets a paragraph whenever its width changes
+
+   Opt out:   class="no-rag" or data-rag="off" on an element or a parent
+   Opt in:    data-rag="on" on any other block of text
+   Debug:     add ?rag=debug to the URL to tint lines by tracking
+              (blue = tightened, red = loosened); ?rag=off to compare
+   From the console: rag.refresh(), rag.off(), rag.on()
+
+   The words themselves are never changed. Breaks are <rag-br>, tracking
+   is <rag-l> (tags no stylesheet targets), and the line breaks and added
+   hyphens are drawn by CSS, so copied text reads exactly as written.
+   ───────────────────────────────────────────────────────────── */
+(function () {
+  'use strict';
+
+  // ---- SETTINGS ------------------------------------------------
+  const RAG = {
+    selector: 'p, h1, h2, h3, h4, li, blockquote, figcaption, dd, [data-rag="on"]',
+    exclude: '.no-rag, [data-rag="off"], nav, button, .nav-links, #media-overlay',
+    headings: 'h1, h2, h3, h4',
+
+    tracking: 20,          // most a line's tracking may change, ± in 1/1000 em
+    maxPullback: 2,        // most words a line may send down vs. a full line
+    minLastLine: 0.25,     // last line: at least this share of the column
+    minLastLineHeading: 0.4,
+    orphanWordHeading: 7,  // headings may end on one word this long (letters)
+
+    hyphenMinWord: 8,      // only words of 8+ letters are hyphenated...
+    hyphenLeft: 3,         // ...past the third letter...
+    hyphenRight: 3,        // ...leaving 3+ letters for the next line
+    hyphenFile: 'rag-hyphenation-en.js', // next to shared.js; loaded only if needed
+
+    safety: 1,             // px left free at the edge so the browser never re-wraps
+  };
+
+  // Cost weights (higher = more avoided)
+  const W = {
+    // choosing breaks
+    short: 6000,      // a line falling short of the column (squared share)
+    firstLine: 1.25,   // first line should be one of the longer ones
+    step: 8000,       // neighbouring lines differing in length (squared share)
+    squeeze: 40,      // tightening a line so it fits (squared share of the limit)
+    pullback: 4000,   // each word beyond maxPullback
+    orphan: 1e6,      // one-word last line (body text)
+    orphanHeading: 1500, // one long word ending a heading: allowed, but only if nothing else works
+    shortLast: 500,   // last line under minLastLine
+    lastThird: 100,   // last line under a third of the column
+    overflow: 1e7,    // a word wider than the column
+    softHyphen: 450,  // added hyphen: last resort
+    hardHyphen: 60,   // breaking after a hyphen already in the word
+    dash: 8,          // breaking after an attached en/em dash or slash
+    // smoothing the edge with tracking, once breaks are chosen
+    smoothStep: 1,    // neighbouring lines differing in length
+    smoothFill: 0.4,  // lines short of the column
+    smoothTight: 0.006,  // tightening by the full limit
+    smoothLoose: 0.012,  // loosening by the full limit (costs more: "if forced, tighten")
+  };
+
+  const ARTICLES = new Set(['a', 'an', 'the']);
+  const WEAK = new Set(['and', 'or', 'but', 'nor', 'of', 'to', 'in', 'on', 'at', 'by', 'for',
+    'with', 'from', 'into', 'onto', 'as', 'is', 'are', 'was', 'be', 'i', 'if', 'so', 'not', 'no',
+    'my', 'our', 'your', 'his', 'her', 'its', 'their', 'this', 'that', 'than', 'via', 'per', 'up',
+    'it', 'we', 'he', 'she', 'they', 'you', 'who', 'all', 'how']);
+  const TITLES = /^(mr|mrs|ms|dr|st|prof|mt|no|vs|jr|sr)\.$/i;
+  const ABBREV = /^(mr|mrs|ms|dr|st|prof|mt|vs|etc|e\.g|i\.e|jr|sr|inc|co|u\.s)\.$/i;
+  const MONTHS = /^(jan(uary)?|feb(ruary)?|mar(ch)?|apr(il)?|may|june?|july?|aug(ust)?|sep(t(ember)?)?|oct(ober)?|nov(ember)?|dec(ember)?)$/i;
+  const NUMBER = /^[$£€#~(]?\d[\d,.:/]*(%|st|nd|rd|th|s|k|m|am|pm)?[)]?$/i;
+  const CLOSERS = '"\'”’)\\]»';
+  const SENT_END = new RegExp('[.!?…][' + CLOSERS + ']*$');
+  const CLAUSE_END = new RegExp('[,;:][' + CLOSERS + ']*$');
+  const STRIP = /^[^\p{L}\p{N}&]+|[^\p{L}\p{N}&]+$/gu;
+  const DASH_START = /^[—–-]/;
+
+  const WS = /[ \t\n\r\f]+/g;                     // breakable spaces (not &nbsp;)
+  const ATOMIC = new Set(['IMG', 'SVG', 'VIDEO', 'CANVAS', 'IFRAME', 'INPUT', 'SELECT',
+    'TEXTAREA', 'BUTTON', 'OBJECT', 'EMBED', 'PICTURE', 'MATH', 'AUDIO']);
+  const SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'TEMPLATE', 'NOSCRIPT']);
+  const INLINE_DISPLAYS = new Set(['inline', 'contents']);
+
+  const debug = /[?&]rag=debug\b/.test(location.search);
+  const scriptSrc = (document.currentScript && document.currentScript.src) || 'shared.js';
+  const state = new WeakMap();   // el -> { w, fs, failed, wantsHyphen }
+  const tracked = new Set();
+  const atoms = new WeakSet();   // inline elements measured as a whole
+  let enabled = !/[?&]rag=off\b/.test(location.search);
+  let hyph = null;               // hyphenation trie, once loaded
+  let hyphLoading = false;
+
+  // ---- STYLES --------------------------------------------------
+  const css = document.createElement('style');
+  css.textContent =
+    'rag-l{display:inline}' +
+    'rag-br::before{content:"\\A";white-space:pre}' +
+    'rag-hy::after{content:"-"}' +
+    (debug ? 'rag-l[data-t^="-"]{background:rgba(0,121,220,.15)}' +
+             'rag-l:not([data-t^="-"]){background:rgba(220,40,0,.15)}' +
+             '[data-ragged]{outline:1px dashed rgba(0,121,220,.4)}' : '');
+  document.head.appendChild(css);
+
+
+  /* ===== 1. UN-RAG: put an element back exactly as it was ===== */
+  function unrag(el) {
+    if (!el.hasAttribute('data-ragged')) return;
+    el.querySelectorAll('rag-br, rag-hy').forEach(n => n.remove());
+    el.querySelectorAll('rag-l').forEach(n => n.replaceWith(...n.childNodes));
+    el.normalize();
+    el.removeAttribute('data-ragged');
+  }
+
+
+  /* ===== 2. READ the element into segments of words ===== */
+  // A segment is the text between hard breaks (<br>s already in the HTML).
+  // Each word ("box") is a list of pieces: {node,start,end} text ranges or {el} atoms.
+
+  function eligible(el) {
+    if (!el.isConnected || el.closest(RAG.exclude)) return false;
+    const cs = getComputedStyle(el);
+    if (cs.display !== 'block' && cs.display !== 'list-item') return false;
+    if (!/^(start|left|-webkit-left)$/.test(cs.textAlign)) return false;
+    if (cs.direction !== 'ltr' || cs.writingMode !== 'horizontal-tb') return false;
+    if (cs.whiteSpace !== 'normal' && cs.whiteSpace !== 'pre-line') return false;
+    if (cs.visibility === 'hidden') return false;
+    return true;
+  }
+
+  function readSegments(el) {
+    const segs = [];
+    let seg = newSeg();
+    let box = null;       // word being built
+    let glue = null;      // whitespace waiting between two words
+    let ok = true;
+
+    function newSeg() { return { boxes: [], glues: [] }; }
+    function endSeg() {
+      if (box) { seg.boxes.push(box); box = null; }
+      if (seg.boxes.length) segs.push(seg);
+      seg = newSeg(); glue = null;
+    }
+    function addPiece(p, text) {
+      if (!box) {
+        if (seg.boxes.length) seg.glues.push(glue);   // glue before this word
+        box = { pieces: [], text: '' };
+        glue = null;
+      }
+      p.off = box.text.length;
+      box.pieces.push(p);
+      box.text += text;
+    }
+    function addSpace(node, start, end) {
+      if (box) { seg.boxes.push(box); box = null; glue = { node, start, end }; }
+      else if (glue) { glue.endNode = node; glue.end2 = end; }   // run continues
+      else if (seg.boxes.length) glue = { node, start, end };
+    }
+
+    (function walk(parent) {
+      for (const n of Array.from(parent.childNodes)) {
+        if (!ok) return;
+        if (n.nodeType === 3) {
+          const t = n.data;
+          let i = 0, m;
+          WS.lastIndex = 0;
+          while ((m = WS.exec(t))) {
+            if (m.index > i) addPiece({ node: n, start: i, end: m.index }, t.slice(i, m.index));
+            addSpace(n, m.index, m.index + m[0].length);
+            i = m.index + m[0].length;
+          }
+          if (i < t.length) addPiece({ node: n, start: i, end: t.length }, t.slice(i));
+        } else if (n.nodeType === 1) {
+          if (SKIP_TAGS.has(n.tagName)) continue;
+          if (n.tagName === 'BR') { endSeg(); continue; }
+          const cs = getComputedStyle(n);
+          if (cs.display === 'none') continue;
+          const tag = n.tagName.toUpperCase();
+          if (ATOMIC.has(tag) || /^inline-/.test(cs.display)) {
+            atoms.add(n);
+            addPiece({ el: n }, '\uFFFC');
+          } else if (INLINE_DISPLAYS.has(cs.display)) {
+            if (cs.whiteSpace === 'nowrap' || cs.whiteSpace === 'pre') { atoms.add(n); addPiece({ el: n }, '\uFFFC'); }
+            else walk(n);
+          } else { ok = false; return; }   // a block inside: leave this element alone
+        }
+      }
+    })(el);
+    endSeg();
+    return ok ? segs : null;
+  }
+
+
+  /* ===== 3. MEASURE words and spaces in the real font ===== */
+  const range = document.createRange();
+  const canvas = document.createElement('canvas').getContext('2d');
+  const fontCache = new Map();
+
+  function rectsOf(p, s, e) {
+    if (p.el) return [p.el.getBoundingClientRect()];
+    range.setStart(p.node, s); range.setEnd(p.node, e);
+    return range.getClientRects();
+  }
+  function widthOf(p, s, e) {
+    if (p.el) {
+      const cs = getComputedStyle(p.el);
+      return p.el.getBoundingClientRect().width + (parseFloat(cs.marginLeft) || 0) + (parseFloat(cs.marginRight) || 0);
+    }
+    let w = 0;
+    for (const r of rectsOf(p, s, e)) w += r.width;
+    return w;
+  }
+  function styleOf(node) {
+    const el = node.nodeType === 1 ? node : node.parentElement;
+    let f = fontCache.get(el);
+    if (!f) {
+      const cs = getComputedStyle(el);
+      const fs = parseFloat(cs.fontSize) || 16;
+      f = {
+        fs,
+        ls: cs.letterSpacing === 'normal' ? 0 : parseFloat(cs.letterSpacing) || 0,
+        ws: cs.wordSpacing === 'normal' ? 0 : parseFloat(cs.wordSpacing) || 0,
+        font: cs.fontStyle + ' ' + cs.fontWeight + ' ' + cs.fontSize + ' ' + cs.fontFamily,
+      };
+      fontCache.set(el, f);
+    }
+    return f;
+  }
+  function textWidth(f, s) {
+    canvas.font = f.font;
+    return canvas.measureText(s).width + f.ls * s.length;
+  }
+  const charCount = s => Array.from(s).length;
+
+  // Split each word into parts at places a line may break inside it.
+  function breakPointsIn(text, allowSoft) {
+    const pts = [];   // {at, kind}
+    const re = /[\p{L}\p{N}][-‐](?=[\p{L}\p{N}]{2})|[—–](?=\S)|\/(?=[\p{L}\p{N}]{2})/gu;
+    let m;
+    while ((m = re.exec(text))) {
+      const at = m.index + m[0].length;
+      if (at >= 2 && at < text.length - 1) pts.push({ at, kind: /[-‐]$/.test(m[0]) ? 'hard' : 'dash' });
+    }
+    if (allowSoft && hyph) {
+      const wre = /\p{L}+/gu;
+      while ((m = wre.exec(text))) {
+        const w = m[0];
+        if (w.length < RAG.hyphenMinWord) continue;
+        if (/^\p{Lu}/u.test(w) && m.index === 0 && /\p{Lu}/u.test(w.slice(1))) continue; // ACRONYMS
+        if (/^\p{Lu}/u.test(w)) continue;                                                // Names
+        for (const p of hyphenate(w)) pts.push({ at: m.index + p, kind: 'soft' });
+      }
+    }
+    pts.sort((a, b) => a.at - b.at);
+    return pts;
+  }
+
+  // Map a character offset in a word to (piece, offset in node)
+  function locate(box, at) {
+    for (let i = box.pieces.length - 1; i >= 0; i--) {
+      const p = box.pieces[i];
+      if (at >= p.off) return { p, i, o: p.el ? null : p.start + (at - p.off) };
+    }
+    return { p: box.pieces[0], i: 0, o: box.pieces[0].start };
+  }
+
+  function measureSegment(seg, allowSoft) {
+    const parts = [];
+    const words = [];
+    const gaps = [];
+    // measure gaps first (same-line neighbours give exact space widths)
+    const firstRect = [], lastRect = [];
+    seg.boxes.forEach((b, i) => {
+      const p0 = b.pieces[0], p1 = b.pieces[b.pieces.length - 1];
+      const r0 = rectsOf(p0, p0.start, p0.end), r1 = rectsOf(p1, p1.start, p1.end);
+      firstRect[i] = r0[0]; lastRect[i] = r1[r1.length - 1];
+    });
+    seg.glues.forEach((g, i) => {
+      const a = lastRect[i], b = firstRect[i + 1];
+      const f = styleOf(g.node);
+      let w = null;
+      if (a && b && Math.abs(a.top - b.top) < 2 && b.left >= a.right) w = b.left - a.right;
+      g.w = w; g.f = f;
+      if (w !== null) gaps.push(w);
+    });
+    const median = gaps.length ? gaps.slice().sort((x, y) => x - y)[gaps.length >> 1] : null;
+    seg.glues.forEach(g => {
+      if (g.w === null) g.w = median !== null ? median : textWidth(g.f, ' ') + g.f.ws;
+    });
+
+    seg.boxes.forEach((b, bi) => {
+      const info = wordInfo(b.text);
+      words.push(info);
+      const pts = breakPointsIn(b.text, allowSoft);
+      const cuts = [0, ...pts.map(p => p.at), b.text.length];
+      for (let c = 0; c < cuts.length - 1; c++) {
+        const s = cuts[c], e = cuts[c + 1];
+        let w = 0, k = 0;
+        let fsLast = 16;
+        for (const p of b.pieces) {
+          if (p.el) { if (p.off >= s && p.off < e) w += widthOf(p); continue; }
+          const ps = Math.max(s, p.off), pe = Math.min(e, p.off + (p.end - p.start));
+          if (pe <= ps) continue;
+          const f = styleOf(p.node);
+          const a0 = p.start + ps - p.off, a1 = p.start + pe - p.off;
+          w += widthOf(p, a0, a1);
+          k += charCount(p.node.data.slice(a0, a1)) * f.fs / 1000;
+          fsLast = f.fs;
+        }
+        const last = c === cuts.length - 2;
+        const kind = last ? (bi < seg.boxes.length - 1 ? 'space' : 'end') : pts[c].kind;
+        const part = { w, k, word: bi, after: kind, s, e };
+        if (kind === 'space') { const g = seg.glues[bi]; part.gw = g.w; part.gk = g.f.fs / 1000; }
+        if (kind === 'soft') {
+          const loc = locate(b, e - 1);
+          const f = styleOf(loc.p.el || loc.p.node);
+          part.hw = textWidth(f, '-'); part.hk = f.fs / 1000;
+        }
+        part.fs = fsLast;
+        parts.push(part);
+      }
+    });
+    return { parts, words };
+  }
+
+  function wordInfo(raw) {
+    const core = raw.replace(STRIP, '');
+    const lower = core.toLowerCase();
+    return {
+      raw,
+      lower,
+      sentEnd: SENT_END.test(raw) && !ABBREV.test(raw),
+      clauseEnd: CLAUSE_END.test(raw),
+      article: ARTICLES.has(lower) && !/[.,;:!?]$/.test(raw),
+      weak: WEAK.has(lower) && !/[.,;:!?]$/.test(raw),
+      title: TITLES.test(raw),
+      amp: raw === '&' || raw === '+' || /&$/.test(raw),
+      num: NUMBER.test(raw),
+      month: MONTHS.test(core),
+      cap: /^\p{Lu}/u.test(core),
+      dashStart: DASH_START.test(raw),
+      letters: (core.match(/\p{L}/gu) || []).length,
+    };
+  }
+
+
+  /* ===== 4. CHOOSE breaks + tracking for a whole paragraph ===== */
+  function breakPenalty(words, i, kind) {
+    const a = words[i], b = words[i + 1];
+    if (kind === 'soft') return W.softHyphen;
+    if (kind === 'hard') return W.hardHyphen;
+    if (kind === 'dash') return W.dash;
+    if (!b) return 0;
+    let p = 0;
+    if (!a.sentEnd && !a.clauseEnd) p += 6;
+    else if (a.clauseEnd) p += 1;
+    if (a.article) p += 80;
+    else if (a.title) p += 100;
+    else if (a.amp) p += 80;
+    else if (a.weak) p += 30;
+    else if (a.letters <= 2 && !a.sentEnd && !a.clauseEnd) p += 12;
+    if (a.num && !a.sentEnd && !a.clauseEnd) p += 40;          // 3 | months
+    if (a.month && b.num) p += 100;                            // May | 2027
+    if ((a.weak || a.article) && b.num) p += 100;               // of | 2026
+    const sentenceStart = i === 0 || words[i - 1].sentEnd;
+    if (sentenceStart && !a.sentEnd && !a.clauseEnd && i > 0) p += 60;   // ...today. I | went
+    if (b.sentEnd && words[i + 2]) p += 20;                    // line starts with a sentence's last word
+    if (a.cap && b.cap && !sentenceStart && !a.clauseEnd && !a.sentEnd) p += 40;   // names
+    if (b.dashStart) p += 60;
+    return p;
+  }
+
+  // Even out the edge with tracking: each line moves toward its neighbours
+  // (and a little toward the full measure), paying for every unit of tracking.
+  // The last line is never stretched.
+  function smooth(lines, maxW, T) {
+    const n = lines.length - 1;            // lines that may move
+    if (n < 1) return;
+    for (let pass = 0; pass < 30; pass++) {
+      let moved = 0;
+      for (let i = 0; i < n; i++) {
+        const l = lines[i];
+        if (l.lone || l.k <= 0) continue;
+        const kk = l.k / maxW, w0 = l.w / maxW;
+        // cost(t) = S·Σ(neighbour − len)² + F·(1 − len)² + λ·(t/T)²,  len = w0 + kk·t
+        let A = 0, B = 0;
+        const add = (wt, target) => { A += wt * kk * kk; B += wt * kk * (target - w0); };
+        if (i > 0) add(W.smoothStep, lines[i - 1].len / maxW);
+        if (i < n - 1) add(W.smoothStep, lines[i + 1].len / maxW);
+        add(W.smoothFill, 1);
+        const tryT = lam => B / (A + lam / (T * T));
+        let t = tryT(W.smoothLoose);
+        if (t < 0) t = tryT(W.smoothTight);
+        const hi = Math.min(T, (l.max - l.w) / l.k);   // never past the edge
+        t = Math.max(-T, Math.min(hi, t));
+        if (Math.abs(t - l.t) > 0.01) moved++;
+        l.t = t; l.len = l.w + t * l.k;
+      }
+      if (!moved) break;
+    }
+  }
+
+  function solve(m, maxW, firstMax, isHeading) {
+    const { parts, words } = m;
+    const n = parts.length;
+    const T = RAG.tracking;
+    const cumW = [0], cumK = [0];
+    for (let i = 0; i < n; i++) {
+      const p = parts[i];
+      cumW.push(cumW[i] + p.w + (p.after === 'space' ? p.gw : 0));
+      cumK.push(cumK[i] + p.k + (p.after === 'space' ? p.gk : 0));
+    }
+    const isBreak = i => i === n - 1 || parts[i].after !== 'end';
+    const lineW = (a, b) => cumW[b + 1] - cumW[a] - (parts[b].after === 'space' ? parts[b].gw : 0) + (parts[b].after === 'soft' ? parts[b].hw : 0);
+    const lineK = (a, b) => cumK[b + 1] - cumK[a] - (parts[b].after === 'space' ? parts[b].gk : 0) + (parts[b].after === 'soft' ? parts[b].hk : 0);
+
+    // Fits on one line already? Leave it alone.
+    if (lineW(0, n - 1) <= firstMax) return null;
+
+    const memo = new Map();
+    function line(a, b) {
+      const key = a * 65536 + b;
+      let L = memo.get(key);
+      if (L) return L;
+      const max = a === 0 ? firstMax : maxW;
+      const w = lineW(a, b), k = lineK(a, b);
+      const last = b === n - 1;
+      let t = 0, cost = 0;
+      // tighten only as much as needed to fit; smoothing comes later
+      if (w > max) t = k > 0 ? -(w - max) / k : -Infinity;
+      if (t < -T) { cost += W.overflow * (1 + (w - T * k - max) / maxW); t = -T; }
+      cost += W.squeeze * (t / T) ** 2;
+      const len = w + t * k;
+      const frac = len / maxW;
+      if (last) {
+        const lastWords = parts[b].word - parts[a].word + 1;
+        if (lastWords === 1 && a > 0) {
+          const wd = words[parts[b].word];
+          cost += (isHeading && wd.letters >= RAG.orphanWordHeading) ? W.orphanHeading : W.orphan;
+        }
+        const minLast = isHeading ? RAG.minLastLineHeading : RAG.minLastLine;
+        if (frac < minLast) cost += W.shortLast * ((minLast - frac) / minLast) ** 1.5;
+        if (frac < 1 / 3) cost += W.lastThird * ((1 / 3 - frac) * 3) ** 2;
+        L = { w, k, t, len, cost, last: true };
+      } else {
+        const f = (max - len) / maxW;
+        cost += W.short * (a === 0 ? W.firstLine : 1) * f * f;
+        cost += breakPenalty(words, parts[b].word, parts[b].after);
+        L = { w, k, t, len, cost, last: false };
+      }
+      memo.set(key, L);
+      return L;
+    }
+
+    // Candidate ends for a line starting at part a
+    const candMemo = new Map();
+    function candidates(a) {
+      let c = candMemo.get(a);
+      if (c) return c;
+      c = [];
+      const max = a === 0 ? firstMax : maxW;
+      let greedy = -1;
+      for (let b = a; b < n; b++) {
+        const w = lineW(a, b);
+        if (w - T * lineK(a, b) > max + 0.01) break;
+        if (!isBreak(b)) continue;
+        if (w <= max) greedy = b;
+        c.push(b);
+      }
+      if (!c.length) {   // nothing fits: the first possible break, overflowing
+        let b = a; while (!isBreak(b)) b++;
+        c.push(b);
+      }
+      const gWord = greedy >= 0 ? parts[greedy].word : parts[c[c.length - 1]].word;
+      c = c.map(b => ({ b, back: Math.max(0, gWord - parts[b].word) }))
+           .filter(x => x.back <= RAG.maxPullback + 1 || x.b === n - 1);
+      if (!c.length) c = [{ b: (function () { let b = a; while (!isBreak(b)) b++; return b; })(), back: 0 }];
+      candMemo.set(a, c);
+      return c;
+    }
+
+    // DP over (line, line number capped at 3, lines since an added hyphen capped at 2)
+    const best = new Map();   // key -> {cost, prev, a, b, kc, s}
+    const keyOf = (a, b, kc, s) => ((a * 65536 + b) * 4 + kc) * 3 + s;
+    const byEnd = Array.from({ length: n }, () => []);
+    function push(st) {
+      const k = keyOf(st.a, st.b, st.kc, st.s);
+      const old = best.get(k);
+      if (!old) { best.set(k, st); byEnd[st.b].push(st); }
+      else if (st.cost < old.cost) Object.assign(old, st);
+    }
+    const softOK = (b, kc, s) => parts[b].after !== 'soft' || (kc >= 3 && s > 0 && b !== n - 1);
+    // (s tracks lines since a hyphenated break, so none lands in the last two lines)
+
+    for (const { b, back } of candidates(0)) {
+      if (!softOK(b, 1, 2)) continue;
+      const L = line(0, b);
+      push({ a: 0, b, kc: 1, s: (parts[b].after === 'soft' || parts[b].after === 'hard') ? 0 : 2, cost: L.cost + pull(back, b), prev: null });
+    }
+    function pull(back, b) { return b === n - 1 ? 0 : Math.max(0, back - RAG.maxPullback) * W.pullback; }
+
+    for (let e = 0; e < n - 1; e++) {
+      for (const st of byEnd[e]) {
+        const a2 = e + 1;
+        const prevL = line(st.a, st.b);
+        for (const { b, back } of candidates(a2)) {
+          const kc = Math.min(st.kc + 1, 3);
+          if (!softOK(b, kc, st.s)) continue;
+          const s = (parts[b].after === 'soft' || parts[b].after === 'hard') ? 0 : Math.min(st.s + 1, 2);
+          if (b === n - 1 && s < 2) continue;              // hyphen too close to the end
+          const L = line(a2, b);
+          let c = st.cost + L.cost + pull(back, b);
+          if (!L.last) {
+            c += W.step * ((L.len - prevL.len) / maxW) ** 2;
+          }
+          push({ a: a2, b, kc, s, cost: c, prev: st });
+        }
+      }
+    }
+
+    let end = null;
+    for (const st of byEnd[n - 1]) if (!end || st.cost < end.cost) end = st;
+    if (!end) return null;
+    const lines = [];
+    for (let st = end; st; st = st.prev) {
+      const L = line(st.a, st.b);
+      lines.unshift({ a: st.a, b: st.b, w: L.w, k: L.k, t: L.t, len: L.len,
+        lone: parts[st.a].word === parts[st.b].word, max: st.a === 0 ? firstMax : maxW });
+    }
+    smooth(lines, maxW, T);
+    // Is this a rag hyphenation could improve?
+    let worst = 1;
+    lines.forEach((l, i) => { if (i < lines.length - 1) worst = Math.min(worst, l.len / maxW); });
+    return { lines, cost: end.cost, worst, poor: worst < 0.72 || end.cost >= W.orphan };
+  }
+
+
+  /* ===== 5. WRITE the breaks and tracking into the page ===== */
+  function posAt(seg, part, edge) {
+    // edge 'start' | 'end' of a part, as {node, offset} or {before|after: element}
+    const box = seg.boxes[part.word];
+    if (edge === 'start') {
+      const { p, o } = locate(box, part.s);
+      return p.el ? { before: p.el } : { node: p.node, o };
+    }
+    const { p, o } = locate(box, part.e - 1);
+    return p.el ? { after: p.el } : { node: p.node, o: o + 1 };
+  }
+
+  function insertAt(pos, newNode) {
+    if (pos.before) { pos.before.parentNode.insertBefore(newNode, pos.before); return; }
+    if (pos.after) { pos.after.parentNode.insertBefore(newNode, pos.after.nextSibling); return; }
+    const { node, o } = pos;
+    if (o >= node.length) node.parentNode.insertBefore(newNode, node.nextSibling);
+    else if (o <= 0) node.parentNode.insertBefore(newNode, node);
+    else node.parentNode.insertBefore(newNode, node.splitText(o));
+  }
+
+  function textNodesBetween(root, startNode, endNode) {
+    const out = [];
+    const tw = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    tw.currentNode = startNode;
+    let n = startNode;
+    while (n) { out.push(n); if (n === endNode) break; n = tw.nextNode(); }
+    return out;
+  }
+
+  function insideAtom(node, root) {
+    for (let e = node.parentElement; e && e !== root; e = e.parentElement) if (atoms.has(e) || e.namespaceURI !== 'http://www.w3.org/1999/xhtml') return true;
+    return false;
+  }
+
+  function trackRange(root, start, end, t) {
+    // start/end are text positions; wrap every text node piece between them
+    const nodes = textNodesBetween(root, start.node, end.node);
+    for (const node of nodes) {
+      if (insideAtom(node, root)) continue;
+      const s = node === start.node ? start.o : 0;
+      const e = node === end.node ? end.o : node.length;
+      if (e <= s) continue;
+      let target = node;
+      if (e < target.length) target.splitText(e);
+      if (s > 0) target = target.splitText(s);
+      const f = styleOf(target.parentElement);
+      const wrap = document.createElement('rag-l');
+      wrap.style.letterSpacing = (f.ls + t * f.fs / 1000).toFixed(3) + 'px';
+      if (debug) wrap.dataset.t = t.toFixed(1);
+      target.parentNode.insertBefore(wrap, target);
+      wrap.appendChild(target);
+    }
+  }
+
+  function firstTextPos(seg, part, fromEnd) {
+    // nearest text position inside the part (atoms can't be tracked)
+    const box = seg.boxes[part.word];
+    const ps = box.pieces.filter(p => !p.el && p.off < part.e && p.off + (p.end - p.start) > part.s);
+    if (!ps.length) return null;
+    const p = fromEnd ? ps[ps.length - 1] : ps[0];
+    if (!fromEnd) return { node: p.node, o: p.start + Math.max(0, part.s - p.off) };
+    return { node: p.node, o: p.start + Math.min(p.end - p.start, part.e - p.off) };
+  }
+
+  function applySegment(el, seg, m, sol) {
+    const { parts } = m;
+    const L = sol.lines;
+    for (let li = L.length - 1; li >= 0; li--) {
+      const ln = L[li];
+      // tracking for this line
+      if (Math.abs(ln.t) >= 0.5) {
+        let a = ln.a, b = ln.b;
+        let s = firstTextPos(seg, parts[a], false);
+        while (!s && a < b) s = firstTextPos(seg, parts[++a], false);
+        let e = firstTextPos(seg, parts[b], true);
+        while (!e && b > a) e = firstTextPos(seg, parts[--b], true);
+        if (s && e) trackRange(el, s, e, ln.t);
+      }
+      // break before this line
+      if (li > 0) {
+        const prev = parts[L[li - 1].b];
+        const br = document.createElement('rag-br');
+        if (prev.after === 'space') {
+          const g = seg.glues[prev.word];
+          insertAt(g.endNode ? { node: g.endNode, o: g.end2 } : { node: g.node, o: g.end }, br);
+        } else {
+          const pos = posAt(seg, prev, 'end');
+          if (prev.after === 'soft') {
+            const hy = document.createElement('rag-hy');
+            hy.setAttribute('aria-hidden', 'true');
+            insertAt(pos, hy);
+            hy.after(br);
+          } else insertAt(pos, br);
+        }
+      }
+    }
+  }
+
+
+  /* ===== 6. RUN: unrag → measure → solve → write → check ===== */
+  function contentWidth(el) {
+    const cs = getComputedStyle(el);
+    const r = el.getBoundingClientRect();
+    const left = r.left + parseFloat(cs.paddingLeft) + parseFloat(cs.borderLeftWidth);
+    let w = r.width - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight)
+      - parseFloat(cs.borderLeftWidth) - parseFloat(cs.borderRightWidth);
+    // If the box runs past the screen edge, set the text to what's visible,
+    // mirroring the left margin so lines don't touch the edge.
+    const vw = document.documentElement.clientWidth;
+    if (left + w > vw + 0.5) w = vw - left - Math.min(Math.max(left, 0), 24);
+    const fs = parseFloat(cs.fontSize) || 16;
+    return { w, indent: parseFloat(cs.textIndent) || 0, fs, lh: parseFloat(cs.lineHeight) || fs * 1.25 };
+  }
+
+  function plan(el, extraSafety) {
+    const geo = contentWidth(el);
+    if (geo.w < 20) return null;
+    const segs = readSegments(el);
+    if (!segs) return null;
+    const isHeading = el.matches(RAG.headings);
+    const maxW = geo.w - RAG.safety - (extraSafety || 0);
+    const out = [];
+    let wantsHyphen = false;
+    segs.forEach((seg, si) => {
+      const firstMax = si === 0 ? maxW - geo.indent : maxW;
+      let m = measureSegment(seg, false);
+      let sol = solve(m, maxW, firstMax, isHeading);
+      if (sol && sol.poor) {
+        if (hyph) {
+          const m2 = measureSegment(seg, true);
+          const sol2 = solve(m2, maxW, firstMax, isHeading);
+          if (sol2 && sol2.cost < sol.cost) { m = m2; sol = sol2; }
+        } else wantsHyphen = true;
+      }
+      out.push({ seg, m, sol });
+    });
+    // lines this element should take once set
+    const expected = out.reduce((n, o) => n + (o.sol ? o.sol.lines.length : 1), 0);
+    return { geo, out, wantsHyphen, expected, changes: out.some(o => o.sol) };
+  }
+
+  function apply(el, p) {
+    p.out.forEach(o => { if (o.sol) applySegment(el, o.seg, o.m, o.sol); });
+    el.setAttribute('data-ragged', '');
+  }
+
+  // line boxes the element's text actually occupies
+  function countLines(el, lh) {
+    range.selectNodeContents(el);
+    const rows = [];
+    for (const r of range.getClientRects()) {
+      if (r.width < 0.5 || r.height < 1) continue;
+      const mid = (r.top + r.bottom) / 2;
+      if (!rows.some(y => Math.abs(y - mid) < lh * 0.5)) rows.push(mid);
+    }
+    return rows.length;
+  }
+
+  function process(list) {
+    fontCache.clear();
+    list.forEach(unrag);                                   // write
+    const plans = list.map(el => {                         // read
+      const st = state.get(el) || {};
+      state.set(el, st);
+      st.bw = el.getBoundingClientRect().width;
+      st.fs = parseFloat(getComputedStyle(el).fontSize);
+      if (!eligible(el)) return null;
+      const p = plan(el, 0);
+      st.wantsHyphen = !!(p && p.wantsHyphen);
+      if (st.wantsHyphen) loadHyphenation();
+      return p && p.changes ? p : null;
+    });
+    plans.forEach((p, i) => { if (p) apply(list[i], p); }); // write
+    plans.forEach((p, i) => {                              // read: did the browser re-wrap anything?
+      if (!p) return;
+      const el = list[i];
+      if (countLines(el, p.geo.lh) <= p.expected) return;
+      unrag(el);
+      const p2 = plan(el, Math.max(3, p.geo.fs * 0.25));   // retry with more room at the edge
+      if (!p2 || !p2.changes) return;
+      apply(el, p2);
+      if (countLines(el, p2.geo.lh) > p2.expected) unrag(el);
+    });
+  }
+
+
+  /* ===== 7. HYPHENATION (Liang patterns, loaded on demand) ===== */
+  function buildTrie(patterns) {
+    const tree = {};
+    for (const size in patterns) {
+      const list = patterns[size].match(new RegExp('.{1,' + (+size) + '}', 'g')) || [];
+      for (const pat of list) {
+        const chars = pat.replace(/[0-9]/g, '');
+        const points = pat.split(/\D/).map(x => +x || 0);
+        let t = tree;
+        for (const ch of chars) t = t[ch] || (t[ch] = {});
+        t.pts = points;
+      }
+    }
+    return tree;
+  }
+  function hyphenate(word) {
+    // returns break offsets inside the word
+    const w = '_' + word.toLowerCase() + '_';
+    const pts = new Array(w.length + 1).fill(0);
+    for (let i = 0; i < w.length; i++) {
+      let t = hyph;
+      for (let j = i; j < w.length; j++) {
+        t = t[w[j]];
+        if (!t) break;
+        if (t.pts) t.pts.forEach((v, k) => { if (v > pts[i + k]) pts[i + k] = v; });
+      }
+    }
+    const out = [];
+    for (let i = RAG.hyphenLeft; i <= word.length - RAG.hyphenRight; i++) {
+      if (pts[i + 1] % 2) out.push(i);
+    }
+    return out;
+  }
+  function loadHyphenation() {
+    if (hyph || hyphLoading) return;
+    hyphLoading = true;
+    const s = document.createElement('script');
+    s.src = new URL(RAG.hyphenFile, scriptSrc).href;
+    s.async = true;
+    s.onload = () => {
+      if (window.RAG_HYPHENATION) {
+        hyph = buildTrie(window.RAG_HYPHENATION.patterns);
+        const again = Array.from(tracked).filter(el => (state.get(el) || {}).wantsHyphen);
+        if (again.length) process(again);
+      }
+    };
+    document.head.appendChild(s);
+  }
+
+
+  /* ===== 8. WATCH for width changes ===== */
+  let queue = new Set(), scheduled = false;
+  function schedule(el) {
+    queue.add(el);
+    if (scheduled) return;
+    scheduled = true;
+    requestAnimationFrame(() => {
+      scheduled = false;
+      const list = Array.from(queue).filter(e => e.isConnected);
+      queue = new Set();
+      if (enabled && list.length) process(list);
+    });
+  }
+
+  const ro = 'ResizeObserver' in window ? new ResizeObserver(entries => {
+    for (const en of entries) {
+      const el = en.target;
+      const st = state.get(el);
+      const w = el.getBoundingClientRect().width;
+      const fs = parseFloat(getComputedStyle(el).fontSize);
+      if (!st || st.bw === undefined || Math.abs(st.bw - w) > 0.5 || st.fs !== fs) schedule(el);
+    }
+  }) : null;
+
+  function collect() {
+    const found = Array.from(document.querySelectorAll(RAG.selector))
+      .filter(el => !el.closest(RAG.exclude))
+      // the innermost match wins (e.g. a <p> inside an <li>)
+      .filter((el, _, all) => !el.querySelector(RAG.selector));
+    found.forEach(el => {
+      if (tracked.has(el)) return;
+      tracked.add(el);
+      if (ro) ro.observe(el);
+    });
+    return found;
+  }
+
+  function refresh(el) {
+    if (!enabled) return;
+    const list = el ? [el] : collect();
+    
+    process(list);
+  }
+
+  function start() {
+    collect();
+    refresh();
+    // re-set once late fonts or images have changed the layout
+    if (document.fonts) document.fonts.addEventListener('loadingdone', () => refresh());
+  }
+
+  window.rag = {
+    refresh,
+    off() { enabled = false; tracked.forEach(unrag); },
+    on() { enabled = true; refresh(); },
+    settings: RAG,
+  };
+
+  function boot() {
+    if (document.fonts && document.fonts.ready) document.fonts.ready.then(start);
+    else start();
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
+  else boot();
+})();
