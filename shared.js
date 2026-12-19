@@ -140,7 +140,7 @@
   });
 
   function setupHoverListeners() {
-    const els = document.querySelectorAll('.linkhover, .miscimages, .button, nav img, .next, .prev, video, iframe');
+    const els = document.querySelectorAll('.linkhover, .miscimages, .button, nav img, nav video.gif, .next, .prev, video:not(.gif), iframe');
     els.forEach(el => {
       el.addEventListener('mouseenter', () => {
         isHoveringLink = true;
@@ -199,6 +199,7 @@ function initLightbox() {
       img.addEventListener('click', (e) => {
         e.stopPropagation();
         lbImg.src = img.src;
+        lbImg.alt = img.alt;
         lbImg.style.display = 'block';
         lbVid.style.display = 'none';
         lbVid.pause(); lbVid.src = '';

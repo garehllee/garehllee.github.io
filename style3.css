@@ -529,6 +529,7 @@ nav .fa { display: none; }
 .rightpart img        { margin: 10px 0; }
 .rightpart video      { margin: 10px 0; width: 100%; }
 .rightpart video:hover { cursor: auto; }
+.rightpart video.gif:hover, .triflex .playitems video.gif:hover { cursor: inherit; } /* converted GIFs keep image cursor */
 .rightpart object     { margin: 10px 0; }
 
 .rightside { display: flex; flex-direction: row; }
@@ -582,6 +583,7 @@ nav .fa { display: none; }
 }
 .photosflex > div            { flex: 1; object-fit: contain; }
 .photosflex > div img        { object-fit: contain; width: 100%; margin: 10px 0; }
+.photosflex > div video.gif  { margin: 10px 0; }
 
 /* Zero-gap photo grid for book scans */
 .photosflex2 {
@@ -592,6 +594,7 @@ nav .fa { display: none; }
 }
 .photosflex2 > div     { flex: 1; object-fit: contain; line-height: 0; }
 .photosflex2 > div img { object-fit: contain; width: 100%; margin: 0; }
+.photosflex2 > div video.gif { margin: 0; }
 
 .imgmargin { width: 100%; margin: 25px 0; }
 
@@ -918,6 +921,7 @@ nav .fa { display: none; }
   .leftside p { font-size: var(--h5); margin-bottom: 10px; color: var(--accent); }
   .rightpart  { width: 100vw; }
   .rightpart img { margin: 0; }
+  .rightpart video:where(.gif) { margin: 0; }
   .rightside  { flex-wrap: wrap; }
   .photosflex { margin: 10px 0; column-gap: 5px; flex-wrap: wrap; }
   .textspace  { width: 100vw; }
