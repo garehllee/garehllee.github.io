@@ -1518,14 +1518,62 @@ function scrollTo(id) {
       if (window.RAG_HYPHENATION) {
         hyph = buildTrie(window.RAG_HYPHENATION.patterns);
         const again = Array.from(tracked).filter(el => (state.get(el) || {}).wantsHyphen);
-        if (again.length) process(again);
+        if (again.length) run(again);
       }
     };
     document.head.appendChild(s);
   }
 
 
-  /* ===== 8. WATCH for width changes ===== */
+  /* ===== 8. SCHEDULE: fonts first, on-screen first, never all at once ===== */
+  // A paragraph is set as soon as ITS fonts are ready (not every font on the
+  // page), on-screen paragraphs first, the rest in small chunks when idle.
+
+  const normFam = f => f.trim().replace(/^["']|["']$/g, '').toLowerCase();
+  function fontInfo(el) {
+    const st = state.get(el) || {};
+    state.set(el, st);
+    if (!st.fonts) {
+      const fonts = new Set(), fams = new Set();
+      const add = e => {
+        const cs = getComputedStyle(e);
+        fonts.add(cs.fontStyle + ' ' + cs.fontWeight + ' ' + cs.fontSize + ' ' + cs.fontFamily);
+        cs.fontFamily.split(',').forEach(f => fams.add(normFam(f)));
+      };
+      add(el);
+      el.querySelectorAll('*').forEach(add);
+      st.fonts = Array.from(fonts); st.fams = fams;
+    }
+    return st;
+  }
+  let fontsSettled = false;   // after document.fonts.ready, stop waiting on anything
+  function fontsReady(el) {
+    if (fontsSettled || !document.fonts || !document.fonts.check) return true;
+    const st = fontInfo(el);
+    if (st.waited) return true;                  // waited once already (e.g. a face failed)
+    return st.fonts.every(f => { try { return document.fonts.check(f); } catch (e) { return true; } });
+  }
+  // Wait for just this element's faces, then set it
+  function waitFonts(el) {
+    const st = fontInfo(el);
+    if (st.waiting) return;
+    st.waiting = true;
+    Promise.all(st.fonts.map(f => document.fonts.load(f).catch(() => null)))
+      .then(() => { st.waiting = false; st.waited = true; if (pending.has(el)) schedule(el); });
+  }
+
+  const pending = new Set();          // waiting on a font
+  function run(list) {
+    if (!enabled) return;
+    const go = [];
+    for (const el of list) {
+      if (!el.isConnected) continue;
+      if (fontsReady(el)) { pending.delete(el); go.push(el); } else { pending.add(el); waitFonts(el); }
+    }
+    if (go.length) process(go);
+  }
+
+  // width changes → next frame
   let queue = new Set(), scheduled = false;
   function schedule(el) {
     queue.add(el);
@@ -1533,19 +1581,36 @@ function scrollTo(id) {
     scheduled = true;
     requestAnimationFrame(() => {
       scheduled = false;
-      const list = Array.from(queue).filter(e => e.isConnected);
+      const list = Array.from(queue);
       queue = new Set();
-      if (enabled && list.length) process(list);
+      run(list);
     });
+  }
+
+  // off-screen work → idle time, a few elements at a time
+  const idleQ = [];
+  const whenIdle = window.requestIdleCallback
+    ? f => requestIdleCallback(f, { timeout: 400 })
+    : f => setTimeout(f, 40);
+  let idling = false;
+  function idleLater(list) {
+    idleQ.push(...list);
+    if (!idling) { idling = true; whenIdle(idleStep); }
+  }
+  function idleStep(deadline) {
+    const until = performance.now() + (deadline && deadline.timeRemaining ? Math.max(4, Math.min(deadline.timeRemaining(), 12)) : 8);
+    while (idleQ.length && performance.now() < until) run(idleQ.splice(0, 4));
+    if (idleQ.length) whenIdle(idleStep); else idling = false;
   }
 
   const ro = 'ResizeObserver' in window ? new ResizeObserver(entries => {
     for (const en of entries) {
       const el = en.target;
       const st = state.get(el);
-      const w = el.getBoundingClientRect().width;
-      const fs = parseFloat(getComputedStyle(el).fontSize);
-      if (!st || st.bw === undefined || Math.abs(st.bw - w) > 0.5 || st.fs !== fs) schedule(el);
+      if (!st || st.bw === undefined) continue;          // not set yet: the queues own it
+      const box = en.borderBoxSize && en.borderBoxSize[0];
+      const w = box ? box.inlineSize : el.getBoundingClientRect().width;
+      if (Math.abs(st.bw - w) > 0.5) schedule(el);       // width changed (height changes are ours)
     }
   }) : null;
 
@@ -1553,7 +1618,7 @@ function scrollTo(id) {
     const found = Array.from(document.querySelectorAll(RAG.selector))
       .filter(el => !el.closest(RAG.exclude))
       // the innermost match wins (e.g. a <p> inside an <li>)
-      .filter((el, _, all) => !el.querySelector(RAG.selector));
+      .filter(el => !el.querySelector(RAG.selector));
     found.forEach(el => {
       if (tracked.has(el)) return;
       tracked.add(el);
@@ -1562,18 +1627,26 @@ function scrollTo(id) {
     return found;
   }
 
+  // Set everything now (for the console, or after changing text with JS)
   function refresh(el) {
     if (!enabled) return;
-    const list = el ? [el] : collect();
-    
-    process(list);
+    process(el ? [el] : collect());
   }
 
   function start() {
-    collect();
-    refresh();
-    // re-set once late fonts or images have changed the layout
-    if (document.fonts) document.fonts.addEventListener('loadingdone', () => refresh());
+    const all = collect();
+    const vh = window.innerHeight || 800;
+    const now = [], later = [];
+    for (const el of all) {
+      const r = el.getBoundingClientRect();
+      (r.bottom > -vh * 0.5 && r.top < vh * 1.5 ? now : later).push(el);
+    }
+    run(now);
+    idleLater(later);
+    // safety net: never wait on a font forever
+    const giveUp = () => { fontsSettled = true; if (pending.size) run(Array.from(pending)); };
+    if (document.fonts) document.fonts.ready.then(giveUp);
+    setTimeout(giveUp, 4000);
   }
 
   window.rag = {
@@ -1583,10 +1656,10 @@ function scrollTo(id) {
     settings: RAG,
   };
 
-  function boot() {
-    if (document.fonts && document.fonts.ready) document.fonts.ready.then(start);
-    else start();
-  }
-  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
-  else boot();
+  // Narrow screens are where hyphenation is most likely needed: fetch the
+  // patterns now, alongside the page, so they're ready for the first pass.
+  if (Math.min(window.innerWidth, screen.width || 9999) < 700) loadHyphenation();
+
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start);
+  else start();
 })();
